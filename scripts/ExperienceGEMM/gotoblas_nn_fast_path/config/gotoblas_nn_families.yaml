@@ -1,0 +1,224 @@
+version: 1
+plan: gotoblas_nn_fast_path
+
+dispatch_constraints:
+  impl: omp_gotoblas_avx2
+  dispatch_rule: "Only NN matmul calls are routed to omp_gotoblas_avx2 by current dispatch."
+  dispatch_source_refs:
+    - src/gemm/matmul_dispatch.cpp:158
+    - src/gemm/GEMMGotoBLAS.cpp:404
+
+eligible_families:
+  - family_id: fc_forward_mainstream_nn
+    title: FC Forward Mainstream NN
+    operator_family: fc_forward
+    transpose_family: NN
+    backend_requirement: direct_matmul_dispatch
+    eligible: yes
+    reason: "FC forward uses NN matmul and can currently reach omp_gotoblas_avx2."
+    source_refs:
+      - src/layer.cpp:13
+      - src/maths_ops.cpp:544
+      - src/main.cpp:360
+      - src/main.cpp:910
+      - src/cnn_network.cpp:18
+    representative_shapes:
+      - scenario: mlp_fc1_b32
+        shape: [32, 784, 128]
+        source_note: default MLP first layer, 784 -> 128
+      - scenario: mlp_fc1_b64
+        shape: [64, 784, 128]
+        source_note: default MLP first layer, 784 -> 128
+      - scenario: mlp_fc1_b256
+        shape: [256, 784, 128]
+        source_note: default MLP first layer, 784 -> 128
+      - scenario: cnn_fc1_b32
+        shape: [32, 400, 120]
+        source_note: default LeNet-5 style CNN first FC, flatten 400 -> 120
+      - scenario: cnn_fc1_b64
+        shape: [64, 400, 120]
+        source_note: default LeNet-5 style CNN first FC, flatten 400 -> 120
+      - scenario: cnn_fc1_b256
+        shape: [256, 400, 120]
+        source_note: default LeNet-5 style CNN first FC, flatten 400 -> 120
+
+  - family_id: fc_head_small_n_nn
+    title: FC Head / Small-N NN
+    operator_family: fc_forward
+    transpose_family: NN
+    backend_requirement: direct_matmul_dispatch
+    eligible: yes
+    reason: "Small-N FC heads are forward NN matmul cases and currently reachable."
+    source_refs:
+      - src/layer.cpp:13
+      - src/maths_ops.cpp:544
+      - src/cnn_network.cpp:18
+      - src/main.cpp:360
+      - src/main.cpp:910
+      - scripts/ExperienceGEMM/archive/2026-04-pre-micro-macro-refactor/benchmark_gotoblas_avx2_real_shapes.sh:1
+    representative_shapes:
+      - scenario: mlp_fc2_b32
+        shape: [32, 128, 10]
+        source_note: default MLP logits head, 128 -> 10
+      - scenario: mlp_fc2_b64
+        shape: [64, 128, 10]
+        source_note: default MLP logits head, 128 -> 10
+      - scenario: mlp_fc2_b256
+        shape: [256, 128, 10]
+        source_note: default MLP logits head, 128 -> 10
+      - scenario: cnn_fc3_b32
+        shape: [32, 84, 10]
+        source_note: default LeNet-5 style CNN logits head, 84 -> 10
+      - scenario: cnn_fc3_b64
+        shape: [64, 84, 10]
+        source_note: default LeNet-5 style CNN logits head, 84 -> 10
+      - scenario: cnn_fc3_b256
+        shape: [256, 84, 10]
+        source_note: default LeNet-5 style CNN logits head, 84 -> 10
+      - scenario: cnn_fc2_smallk_b32
+        shape: [32, 84, 32]
+        source_note: narrow FC head extension, 84 -> 32
+      - scenario: cnn_fc2_smallk_b64
+        shape: [64, 84, 32]
+        source_note: narrow FC head extension, 84 -> 32
+      - scenario: cnn_fc2_smallk_b256
+        shape: [256, 84, 32]
+        source_note: narrow FC head extension, 84 -> 32
+
+  - family_id: fc_wide_output_nn
+    title: Wide-Output FC NN
+    operator_family: fc_forward
+    transpose_family: NN
+    backend_requirement: direct_matmul_dispatch
+    eligible: yes
+    reason: "Wide-output FC forward cases remain NN and are currently reachable."
+    source_refs:
+      - src/layer.cpp:13
+      - src/maths_ops.cpp:544
+      - src/main.cpp:360
+      - src/main.cpp:910
+      - src/cnn_network.cpp:18
+      - scripts/ExperienceGEMM/archive/2026-04-pre-micro-macro-refactor/benchmark_gotoblas_avx2_real_shapes.sh:1
+    representative_shapes:
+      - scenario: mlp_fc1_hidden256_b32
+        shape: [32, 784, 256]
+        source_note: widened MLP first layer, 784 -> 256
+      - scenario: mlp_fc1_hidden256_b64
+        shape: [64, 784, 256]
+        source_note: widened MLP first layer, 784 -> 256
+      - scenario: mlp_fc1_hidden256_b256
+        shape: [256, 784, 256]
+        source_note: widened MLP first layer, 784 -> 256
+      - scenario: cnn_fc1_wide_b32
+        shape: [32, 400, 256]
+        source_note: widened LeNet-5 style CNN first FC, 400 -> 256
+      - scenario: cnn_fc1_wide_b64
+        shape: [64, 400, 256]
+        source_note: widened LeNet-5 style CNN first FC, 400 -> 256
+      - scenario: cnn_fc1_wide_b256
+        shape: [256, 400, 256]
+        source_note: widened LeNet-5 style CNN first FC, 400 -> 256
+
+  - family_id: conv_dx_extremely_skinny_k_nn
+    title: Conv-dX Extremely Skinny-K NN
+    operator_family: conv_backward_dx
+    transpose_family: NN
+    backend_requirement: reference_conv_only
+    eligible: yes
+    reason: "Reference conv backward dX uses dout.matmul_into(kernels, dcols, false, false), so it is NN and currently reachable when reference conv backend is used."
+    source_refs:
+      - src/conv2d_layer.cpp:1075
+      - src/conv2d_layer.cpp:1121
+      - src/main.cpp:879
+      - scripts/ExperienceGEMM/archive/2026-04-pre-micro-macro-refactor/benchmark_gotoblas_avx2_real_shapes.sh:1
+    representative_shapes:
+      - scenario: cnn_conv1_dX_b32
+        shape: [25088, 6, 25]
+        source_note: conv1 dX, batch 32, 32*28*28 by 6*25
+      - scenario: cnn_conv1_dX_b64
+        shape: [50176, 6, 25]
+        source_note: conv1 dX, batch 64, 64*28*28 by 6*25
+      - scenario: cnn_conv1_dX_b256
+        shape: [200704, 6, 25]
+        source_note: conv1 dX, batch 256, 256*28*28 by 6*25
+      - scenario: cnn_conv2_dX_b32
+        shape: [3200, 16, 150]
+        source_note: conv2 dX, batch 32, 32*10*10 by 16*150
+      - scenario: cnn_conv2_dX_b64
+        shape: [6400, 16, 150]
+        source_note: conv2 dX, batch 64, 64*10*10 by 16*150
+      - scenario: cnn_conv2_dX_b256
+        shape: [25600, 16, 150]
+        source_note: conv2 dX, batch 256, 256*10*10 by 16*150
+
+tracked_non_eligible_families:
+  - family_id: fc_backward_dinput_nt
+    title: FC Backward dInput
+    operator_family: fc_backward_dinput
+    transpose_family: NT
+    backend_requirement: direct_matmul_dispatch
+    eligible: no
+    reason: "MatMulGradFn computes dA via grad_output.matmul_into(B, dA, false, true), which is NT and bypasses the current NN-only fast path."
+    source_refs:
+      - src/maths_ops.cpp:137
+    representative_shapes:
+      - scenario: mlp_fc_backward_dinput
+        shape: [64, 10, 128]
+        source_note: representative FC backward dInput pattern
+
+  - family_id: fc_backward_dweight_tn
+    title: FC Backward dWeight
+    operator_family: fc_backward_dweight
+    transpose_family: TN
+    backend_requirement: direct_matmul_dispatch
+    eligible: no
+    reason: "MatMulGradFn computes dB via A.matmul_into(grad_output, dB, true, false), which is TN and bypasses the current NN-only fast path."
+    source_refs:
+      - src/maths_ops.cpp:148
+    representative_shapes:
+      - scenario: mlp_fc_backward_dweight
+        shape: [784, 64, 128]
+        source_note: representative FC backward dWeight pattern
+
+  - family_id: conv_forward_nt
+    title: Conv Reference Forward
+    operator_family: conv_forward
+    transpose_family: NT
+    backend_requirement: reference_conv_only
+    eligible: no
+    reason: "Reference conv forward uses cols.matmul_into(kv, out, false, true), which is NT and bypasses the current NN-only fast path."
+    source_refs:
+      - src/conv2d_layer.cpp:1058
+    representative_shapes:
+      - scenario: conv_forward_reference
+        shape: [576, 25, 6]
+        source_note: representative conv forward GEMM pattern
+
+  - family_id: conv_dw_tn
+    title: Conv Reference dW
+    operator_family: conv_backward_dw
+    transpose_family: TN
+    backend_requirement: reference_conv_only
+    eligible: no
+    reason: "Reference conv backward dW uses dout.matmul_into(cols, dW, true, false), which is TN and bypasses the current NN-only fast path."
+    source_refs:
+      - src/conv2d_layer.cpp:1058
+    representative_shapes:
+      - scenario: conv_backward_dw_reference
+        shape: [6, 25088, 25]
+        source_note: representative conv dW GEMM pattern
+
+  - family_id: onednn_conv_backend
+    title: oneDNN Conv Backend Paths
+    operator_family: conv_backend_onednn
+    transpose_family: backend_owned
+    backend_requirement: onednn_conv
+    eligible: no
+    reason: "oneDNN conv backend is explicitly out of scope for the current reference-path NN fast-path tuning."
+    source_refs:
+      - src/main.cpp:879
+      - tests/test_conv2d_onednn_backend.cpp:1
+    representative_shapes:
+      - scenario: onednn_conv_backend
+        shape: [0, 0, 0]
+        source_note: backend-level exclusion marker

@@ -1,0 +1,32 @@
+ M ProjetRapportlatex/rapportS2.tex
+ M scripts/ExperienceGEMM/find_optimal_threads.sh
+ M scripts/ExperienceGEMM/plot_scaling.py
+ M scripts/README.md
+?? Docs/CD_CNN.md
+?? Docs/CD_CNN.puml
+?? GOTOBLAS_NN_TEST_PLAN.md
+?? archive/
+?? dis.md
+?? dis_ch.md
+?? monthly_report_script.md
+?? pistes.md
+?? plan.md
+?? scripts/ExperienceGEMM/archive/
+?? scripts/ExperienceGEMM/benchmark_omp_blocked_block_sizes.sh
+?? scripts/ExperienceGEMM/benchmark_omp_blocked_packab_block_sizes.sh
+?? scripts/ExperienceGEMM/benchmark_omp_blocked_packed_block_sizes.sh
+?? scripts/ExperienceGEMM/gotoblas_nn_fast_path/
+?? scripts/ExperienceGEMM/plot_omp_3way_with_blocksize32.py
+?? scripts/ExperienceGEMM/plot_omp_blocked_block_sizes.py
+?? scripts/ExperienceGEMM/plot_omp_blocked_vs_packed_block_sizes.py
+?? scripts/ExperienceGEMM/plot_openblas_vs_gotoblas_real_shapes.py
+?? scripts/ExperienceGEMM/validate_block_size_stability.py
+?? scripts/Performance/compare_cnn_mlp.sh
+?? scripts/Performance/compare_mpi_scaling.sh
+?? scripts/Performance/run_gprof_cnn.sh
+?? scripts/Performance/run_mpi_local.sh
+?? scripts/image-1.png
+?? scripts/image-2.png
+?? scripts/image.png
+?? topology.png
+?? topology.svg

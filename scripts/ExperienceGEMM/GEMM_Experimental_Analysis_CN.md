@@ -1,205 +1,55 @@
-# GEMM 实验指南（矩阵乘法）
+# GEMM 多线程实验分析
 
-## 实验配置
+## 目录
 
-### 硬件环境
+1. [实验目标](#1-实验目标)
+2. [实验设置与测量协议](#2-实验设置与测量协议)
+3. [测量方法修正](#3-测量方法修正)
+4. [主要实验结果](#4-主要实验结果)
+5. [16 线程异常的解释](#5-16-线程异常的解释)
+6. [实验结论与参数建议](#6-实验结论与参数建议)
+7. [附录：环境准备与复现命令](#7-附录环境准备与复现命令)
 
-- **处理器**：AMD Ryzen 9 8940HX（32 个逻辑核心，16 个物理核心）
-- **限制配置**：通过 `taskset -c 0-7` 固定到 8 个物理核心
-- **CPU 频率**：锁定在 4.0 GHz（性能模式）
+---
 
-### 测试参数
+## 1. 实验目标
 
-- **矩阵尺寸**：64×64、128×128、256×256、512×512
-- **线程数量**：1、2、4、8、16
-- **实现方式**：OpenMP (OMP)、OpenBLAS (BLAS)
-- **迭代次数**：每个配置 2000 次重复
+本实验围绕三个核心问题展开。第一，小矩阵（64×64 量级，对应 MNIST 28×28 的实际计算规模）在多线程 GEMM 下能否获得性能收益，或同步开销是否反而成为主要成本。第二，OpenMP 手工并行实现与 OpenBLAS（内置线程管理）在扩展性和稳定性上有何差异，哪种实现在不同矩阵规模下更适合实际部署。第三，当线程数超过物理核心数（本实验为 16 线程运行在 8 个物理核心上，即 SMT/超线程模式）时，系统出现了指令数暴增、性能退化等异常，其最一致的解释是什么，以及绑定线程亲和性是否能有效缓解。
+
+实验的具体目标不局限于得出"最优线程数"的单点结论，而是通过执行时间、指令数、IPC、上下文切换、CPU 迁移、缓存缺失等多维指标，建立对多线程 GEMM 扩展行为的整体认知，并评估超线程配置在当前硬件环境下的适用性。
+
+---
+
+## 2. 实验设置与测量协议
+
+### 硬件与软件环境
+
+| 参数 | 配置 |
+|---|---|
+| 处理器 | AMD Ryzen 9 8940HX（16 物理核心，32 逻辑核心） |
+| 核心限制 | `taskset -c 0-7`，限制到 8 个 CPU；在已验证拓扑下（见附录），该集合对应 8 个物理核心 |
+| CPU 频率 | 锁定在 4.0 GHz，关闭 Turbo Boost |
+| 实现方式 | OpenMP (OMP) 手工并行，OpenBLAS (BLAS) |
+| 矩阵尺寸 | 64×64、128×128、256×256、512×512 |
+| 线程数 | 1、2、4、8、16 |
+| 迭代次数 | 程序内部 2000 次（时间与计数器），perf 外部重复 3 次（`-r 3`） |
 
 ### 测量协议
 
-- **预热（Warm-up）**：测量前 5 次迭代（预热指令缓存和数据缓存）
-- **时间测量**：程序内部循环 2000 次迭代，使用 `std::chrono`
-- **硬件计数器测量**：程序内部循环 2000 次迭代，perf 外部重复 3 次（`-r 3`）
-- 鉴于单次运行内部已包含 2000 次迭代以降低测量噪声，对于系统行为重复性较高的稳定配置，perf -r 3 提供了足够的重复性评估。
-- **环境隔离**：
-  - **每一组重启**：每组测试之间重启计算机（减少后台负载异质性）
-  - **清空页缓存**：每次测量前执行 `drop_caches`（减少内存分配波动）
-  - **关闭 Turbo Boost**：确保频率恒定在 4.0 GHz（消除频率动态调整干扰）
-  - 预热是稳定执行路径（缓存/流水线）的主要机制。每一组重启和清空页缓存仅用于减少与系统整体状态相关的组间异质性。
+时间测量使用 `std::chrono`，每个配置在程序内部循环 2000 次，取平均值与标准差；硬件计数器通过 `perf stat` 采集，同样在 2000 次迭代窗口内统计，并由 perf 外部重复 3 次以提供方差估计。每组测试前执行 5 次预热迭代，以稳定指令缓存和数据缓存状态。
 
-## 测量指标
+为减少组间异质性，关键批次之间重启系统，并在每次测量前执行 `drop_caches` 清空页缓存。预热是稳定执行路径的主要机制；重启与清空页缓存的作用是降低系统整体状态带来的跨组干扰，而非替代预热。
 
-### 时间指标
-
-- `Time_us`：平均执行时间（微秒）
-- `StdDev_us`：时间标准差
-- `GFLOPS`：每秒十亿次浮点运算
-
-### 硬件计数器（通过 `perf stat`）
-
-- `Instructions`：执行的指令总数
-- `Cycles`：CPU 周期数
-- `IPC`：每周期指令数（Instructions / Cycles）
-- `Context Switches`：上下文切换次数（内核调度事件）
-- `CPU Migrations`：CPU 迁移次数（内核调度事件）
-- `Cache Misses`：缓存未命中次数
-- `Cache References`：缓存访问总数
-
-**所有指标均包含标准差**，用于评估测量的稳定性。
-
-**注**：`context-switches` 和 `cpu-migrations` 为内核调度事件（software events），用于表征调度与线程迁移行为，而非算术/缓存硬件事件本身。
-
----
-
-## 测量方法学的演进
-
-### 初始问题：Context Switches = 0
-
-**初始命令**：
-
-```bash
-perf stat -e context-switches:u
-```
-
-**结果**：始终为 0
-
-**原因分析**：
-
-`context-switches:u` 为 0 的主要原因是 `:u` 修饰符仅在用户态计数，而上下文切换由内核调度器在内核态完成，因此事件在发生时不满足 `:u` 的计数条件，导致统计值为 0 或极小。**该结果不代表系统未发生调度切换**。
-
-短时间测量窗口（微秒级）会导致统计样本更少，进一步降低捕获概率，但即使在长时间窗口下，`:u` 修饰符仍会排除内核态的调度事件。
-
-**图表**：上下文切换（`:u` 用户态）`output/ExperienceGEMM/BLAS1/hw_metric_cs.png`（已删除）
-
-### 理解 `:u` 修饰符
-
-**用户态（`:u`）**：
-
-- C++/Python 代码
-- BLAS/OpenMP 的用户态部分
-- 算术运算、循环、加载/存储
-- 不使用系统资源的库函数
-- **排除**：调度器执行的上下文切换（即使是 16 线程在 8 核心上的超线程）
-
-**内核态（无修饰符）**：
-
-- 系统调用（`malloc` → `brk`/`mmap`，`printf` → `write`）
-- 中断处理（网络、磁盘、定时器）
-- **调度器**：线程调度决策
-- 内存管理（缺页异常、TLB）
-- **同步机制**：`futex`、锁、线程唤醒
-
-### 解决方案：内核态测量
-
-**测量事件更新为**：
-
-```bash
-perf stat -e context-switches,cpu-migrations
-```
-
-**测量事件**：
-
-- `context-switches`：调度器将 CPU 转交给另一个线程的次数
-- `cpu-migrations`：线程从一个 CPU 迁移到另一个 CPU 的次数
-
-**结果**：在本实验中表现为能够捕获同步和调度事件。
-
-[注意] *此处我假设不带 `:u` 的测量在方法学上是合理的，用于刻画调度成本；但我不完全确定极短执行时间不会引入边界效应。*
-
----
-
-## Cache Misses 问题：小矩阵上的不稳定性
-
-### 尝试 1：L3 Misses 系统级测量（已被放弃）
-
-**命令**：
-
-```bash
-sudo perf stat -a -e amd_l3/l3_lookup_state.l3_miss/
-```
-
-**问题**：
-
-- **`-a` 参数**：测量整个系统
-- **污染**：包含浏览器、IDE、系统守护进程等
-- **结果**：变异系数高达 **58%**（无法使用）
-
-**技术原因**：
-
-`l3_lookup_state.*` 属于 `amd_l3` uncore PMU，该类事件不支持 per-task 归因；因此即使未显式指定 `-a`，perf 也会以 system-wide 方式采集该事件，输出标记为 system wide。`sudo` 仅影响权限（允许访问 uncore PMU），不改变该 PMU 的归因模型。
-
-**立场说明**：
-
-Uncore L3 事件由于 system-wide 归因带来的污染，在短窗口下不适合用于定量比较；因此我们在主要结论中使用 per-task 的 core 事件（`cache-misses` 等），将 uncore L3 仅作为长窗口下的定性趋势参考。
-
-[注意] *在本文档中，cache-misses 仅作为内存压力和局部性丢失的聚合信号（用于相对比较）。不能仅凭此单一事件做精细的层级归因（L1/L2/L3）。*
-
-**图表**：L3 misses 系统级（已放弃）`output/ExperienceGEMM/BLAS1/hw_metric_l3_misses_syswide.png`（已删除）
-
-### 最终方案：进程级 Cache Misses
-
-**命令**：
-
-```bash
-perf stat -e cache-misses,cache-references
-```
-
-**改进**：
-
-- [OK] 移除 `-a` → 仅测量当前进程
-- [OK] 移除 `sudo` → 普通用户权限
-- [OK] 通用事件 → 支持 Intel/AMD
-- [OK] 单次调用 → 提高效率
-
-**`cache-misses` 的性质**：
-
-`cache-misses` 是一个通用事件，常被解读为全局内存压力的聚合指标；不能仅凭此单一事件假定对特定缓存层级的归因。
-
-**图表**：进程级 cache misses `output/ExperienceGEMM/BLAS1/cache_misses_vs_threads.png`
-
-![Cache Misses 进程级测量](../../output/ExperienceGEMM/BLAS1/cache_misses_vs_threads.png)
-
-**观察**：
-
-- BLAS 64x64 小矩阵是直接选择单线程，不到并行阈值
-- 当尺寸变大后，BLAS 开始并行，cache-misses 随线程数增加变得可见；同时其方差小，说明实现更可重复。
-- OpenMP难以预测中大矩阵的小线程的 cache-misses，且方差大，说明实现不稳定。
-
-### 现象分析：高方差的可能原因
-
-**图表**：cache misses 变异系数 `output/ExperienceGEMM/BLAS1/cache_cv_vs_threads.png`
-
-![Cache Misses 变异系数](../../output/ExperienceGEMM/BLAS1/cache_cv_vs_threads.png)
-
-**观察**：
-
-- 小矩阵：大部分方差小于5%
-- 大矩阵：BLAS的大部分方差小于5%，但是OpenMP的方差有时变得非常大，说明实现不稳定。
-
-## 最终测量配置
-
-### 使用的 `perf` 命令
+最终采用的 `perf` 命令如下：
 
 ```bash
 # scripts/ExperienceGEMM/find_optimal_threads.sh
 perf stat -x, -r 3 -e instructions,cycles,context-switches,cpu-migrations,cache-misses,cache-references
 ```
 
-**特点**：
+`-x,` 输出 CSV 格式，`-r 3` 提供 perf 层面的方差估计，不带 `:u` 修饰符以同时覆盖用户态与内核态事件。CSV 输出格式为：
 
-- `-x,`：CSV 格式，便于自动解析
-- `-r 3`：perf 外部重复 3 次，计算方差
-- 单次调用：一次性提取所有指标 + 方差
-- **无修饰符**：测量用户态 + 内核态
-
-**测量层次**：
-
-- **程序内部**：循环 2000 次迭代（提供稳定的平均值）
-- **perf 外部**：重复运行 3 次（提供方差估计）
-
-### CSV 输出格式
-
-```csv
+```
 Implementation,Size,Threads,Time_us,StdDev_us,
 Instructions,Instr_StdDev,Cycles,Cycles_StdDev,
 IPC,IPC_StdDev,CS,CS_StdDev,CpuMigrations,Mig_StdDev,
@@ -208,376 +58,180 @@ CacheMisses,Cache_StdDev,Reps
 
 ---
 
-## BLAS多线程实验结果
+## 3. 测量方法修正
 
-### 执行时间和 IPC
+实验过程中对两项初始测量方案进行了修正，修正原因具有独立的方法学意义，在此集中说明。
 
-**图表**：执行时间和 IPC 扩展性 `output/ExperienceGEMM/BLAS1/scaling_plot_advanced.png`
+**上下文切换的测量方式**：初始命令使用 `perf stat -e context-switches:u`，结果始终为 0。原因在于 `:u` 修饰符限定仅在用户态计数，而上下文切换由内核调度器在内核态完成，该事件在发生时不满足 `:u` 的计数条件，因此统计值为 0 或极小。这一结果不代表系统未发生调度切换；去掉 `:u` 修饰符后，改用 `perf stat -e context-switches,cpu-migrations` 即可捕获内核态调度事件。需要注意，在极短的执行窗口内，单次采样中上下文切换的绝对数量本身较少，但在 2000 次迭代的总窗口下已具备统计可观测性。
+
+**缓存缺失的归因层级**：初始方案尝试使用 `sudo perf stat -a -e amd_l3/l3_lookup_state.l3_miss/` 测量 L3 缺失，结果变异系数高达 58%，无法用于定量比较。主要原因是 `amd_l3` 属于 uncore PMU，该类事件不支持 per-task 归因，无论是否显式指定 `-a`，perf 均以 system-wide 方式采集，包含浏览器、IDE、系统守护进程等所有进程的 L3 访问，在短窗口下污染严重。因此主分析改用 per-task 的通用事件 `cache-misses,cache-references`，去掉 `-a` 与 `sudo`。需要说明，`cache-misses` 是聚合性的内存压力指标，不能据此对 L1/L2/L3 进行精确层级归因；本文中该指标仅用于相对比较（不同线程数之间），而非绝对层级定量。
+
+---
+
+## 4. 主要实验结果
+
+### 规模效应与线程效应
+
+**图表**：执行时间与 IPC 扩展性 `output/ExperienceGEMM/BLAS1/scaling_plot_advanced.png`
 
 ![执行时间和 IPC 扩展性](../../output/ExperienceGEMM/BLAS1/scaling_plot_advanced.png)
 
-**关键观察**：
+在 64×64 矩阵上，BLAS 对所有线程配置均返回相近的执行时间（约 9.4 μs），说明其内部并行化阈值尚未触发，实际以单线程路径执行。OMP 在 2/4/8 线程下可获得小幅改善，但增益有限。在 128×128 至 512×512 范围内，BLAS 随线程数增加呈现出明显的扩展收益，8 线程时达到最优（相比单线程加速 3.3×–5.0×）；OMP 在相同范围内加速比显著偏低，且稳定性较差。在 16 线程配置下，两种实现均出现性能退化：OMP 在 64×64 上执行时间从 8.97 μs 增至 73.00 μs（约 8.1 倍降级），BLAS 在中大矩阵出现指令数暴增和方差极大的异常，该现象将在第 5 节专门分析。
 
-1. **BLAS 在 64×64 上保持单线程**
-   - 原因：未达到内部并行化阈值
-   - 实验结果中所有线程配置性能相同（~9.4 us）
+对比启用 `OMP_PROC_BIND=true`（线程绑定到物理核心）后的重测结果，最优配置汇总如下（`output/ExperienceGEMM/BLAS2/scaling_plot_advanced.png`）：
 
-2. **超线程开销（16 线程在 8 核心上）**
-   - OMP：性能崩溃（64×64 从 8.97 us 降至 73.00 us，**8.1倍降级**）
-   - BLAS：中大矩阵出现异常（指令数暴增 57-245 倍，方差过大，表示输出不稳定）
+![性能对比（按矩阵尺寸）](../../output/ExperienceGEMM/BLAS2/scaling_plot_advanced.png)
 
-### Context Switches：超线程的真实代价
+| 矩阵尺寸 | 最优配置 | 性能 (μs) | 相比单线程 |
+|---|---|---|---|
+| 64×64 | BLAS 单线程 | 9.42 | — |
+| 128×128 | BLAS 8 线程 | 24.29 | 3.5× 加速 |
+| 256×256 | BLAS 8 线程 | 123.75 | 5.0× 加速 |
+| 512×512 | BLAS 8 线程 | 1428.53 | 3.3× 加速 |
 
-**最重要的发现**：16 线程配置（超线程）导致上下文切换暴增
+### 调度开销：上下文切换与 CPU 迁移
 
 **图表**：Context Switches vs 线程数 `output/ExperienceGEMM/BLAS1/context_switches_vs_threads.png`
+
 ![Context Switches vs 线程数](../../output/ExperienceGEMM/BLAS1/context_switches_vs_threads.png)
 
-**关键发现**：
-
-1. **测量成功验证**：无 `:u` 修饰符成功捕获了内核态调度事件
-2. **超线程灾难**：16 线程在 8 核心上导致 **9万次+** 上下文切换（小矩阵）
-3. **尺寸效应**：大矩阵的计算时间更长，单位时间内的切换率相对降低，但绝对数量仍然巨大
-
-**性能影响**：
-
-- OMP 64×64, 16 线程：89,617 次 CS → 时间从 8.97 us 增至 73.00 us（**8.1倍降级**）
-- 上下文切换通常会伴随缓存局部性破坏、流水线状态丢失以及 TLB 压力的增加，从而显著放大内存与调度开销
-
-### CPU Migrations：线程迁移模式
+在 1–8 线程范围内，上下文切换次数维持在个位数至数十次的低水平，说明线程数不超过物理核心数时内核调度介入有限。进入 16 线程配置后，上下文切换数量急剧增加，在小矩阵（64×64）OMP 配置下达到约 89,617 次，大矩阵绝对数量仍然显著，尽管单位计算时间的切换率有所下降。这一变化与线程数超过物理核心数导致的核心争用高度相关，两者在配置维度上同步出现。
 
 **图表**：CPU Migrations vs 线程数 `output/ExperienceGEMM/BLAS1/cpu_migrations_vs_threads.png`
+
 ![CPU Migrations vs 线程数](../../output/ExperienceGEMM/BLAS1/cpu_migrations_vs_threads.png)
 
-**影响**：
+16 线程配置下，CPU 迁移数量在 12K–20K 范围内，说明线程在物理核心之间的漂移相当频繁。每次迁移都可能导致私有缓存（L1/L2）的工作集失效，以及预取器和 TLB 局部性的潜在损失，与缓存缺失指标的高方差观察相洽。
 
-- 16 线程配置下，CPU 迁移数量在 **12K-20K** 范围
-- 每次迁移与以下效应是**相洽的** (is consistent with)：
-  - 私有缓存 (L1/L2) 的重用率降低
-  - TLB/预取器局部性的潜在损失
-  - 线程内存访问延迟增加
-- 这与 `cache-misses` 的高方差观察结果是**相洽的**
+### 缓存缺失
 
-### Cache Misses：方差分析与假说验证
+**图表**：进程级 Cache Misses `output/ExperienceGEMM/BLAS1/cache_misses_vs_threads.png`
 
-**参见前文图表**：
+![Cache Misses 进程级测量](../../output/ExperienceGEMM/BLAS1/cache_misses_vs_threads.png)
 
-- `cache_misses_vs_threads.png`（Cache Misses 绝对值）
-- `cache_cv_vs_threads.png`（Cache Misses 变异系数）
+**图表**：Cache Misses 变异系数 `output/ExperienceGEMM/BLAS1/cache_cv_vs_threads.png`
 
-**关键观察**（以 OMP 64×64 为例）：
+![Cache Misses 变异系数](../../output/ExperienceGEMM/BLAS1/cache_cv_vs_threads.png)
 
-1. **Cache Misses 暴增**：16 线程是 8 线程的 **6.7倍**
-2. **方差反常降低**：变异系数从 1.9% 降至 0.5%
-3. **调度暴增**：Context switches 从 7 增至 89,617
+在 1–8 线程范围内，BLAS 的缓存缺失随矩阵增大而增加，且变异系数（CV）通常低于 5%，说明实现具有较好的可重复性。OMP 在中大矩阵的低线程配置下 CV 波动较大，反映出实现的不稳定性。在 16 线程配置下，OMP 64×64 的缓存缺失是 8 线程的约 6.7 倍，但变异系数反而从 1.9% 降至 0.5%——这一反常的"方差收敛"与调度模式的确定性有关：超线程争用下，每次运行均触发相似的大量调度事件，行为趋于稳定，但代价是持续的高缓存缺失。大矩阵（512×512）的 CV 在 8–13% 范围内，高于小矩阵，可能指向内存带宽竞争或 NUMA 相关的额外不确定性，但目前尚无对照实验支持精确归因。
 
-**解释**：
-
-- 高 CS 导致缓存频繁失效，但这是**确定性行为**（被动等待模式）
-- 方差低是因为调度模式稳定，每次运行的调度行为相似
-- 这**显著支持调度/迁移假说作为当前测量条件下的主导解释**，而非单纯的 false sharing
-
-**变异系数趋势**：
-
-- 小矩阵（64×64, 128×128）：2/4/8 线程的 CV < 4%，稳定
-- 大矩阵（512×512）：CV 在 8-13% 范围，显著高于小矩阵
-- 说明大矩阵有**额外的不确定性来源**（可能是内存带宽竞争、NUMA 效应）
-
-### 假说验证结果
-
-#### 调度/迁移假说：强支持
-
-**证据**：
-
-1. **Context Switches 暴增**：16 线程配置达到 89K-96K
-2. **CPU Migrations 显著**：12K-20K 次迁移
-3. **Cache Misses 与 CS 相关**：CS 增加时 cache misses 同步增加
-4. **小矩阵方差反常**：16 线程的 CV 降低（确定性调度）
-
-**结论**：调度和迁移更可能是 cache misses 高方差的**主要因素**，尤其在超线程配置下。
-
-[注意] *该归因基于强相关性（CS、migrations、cache misses），尚未设计对照实验以形式上排除其他原因（false sharing、内存争用等）。*
-
-### 硬件计数器
+### 指令数与 IPC
 
 **图表**：指令数统计 `output/ExperienceGEMM/BLAS1/hw_metric_instructions.png`
 
 ![指令数统计](../../output/ExperienceGEMM/BLAS1/hw_metric_instructions.png)
 
-**观察**：
-
-- OMP：随线程数线性增加（同步指令开销）
-- BLAS：相对稳定（优化的 SIMD 指令）
-- **异常**：BLAS 16 线程在 128/256/512 矩阵时指令数暴增 57-245 倍
-  **可能原因优先级**：
-  - 可能由自旋等待指令（如 PAUSE）被计入导致（大量低成本指令抬高 IPC）
-  - 多线程自旋等待导致 IPC 指标失真（高 IPC 不代表有效计算）
-
-**图表**：CPU 周期数 `output/ExperienceGEMM/BLAS1/hw_metric_cycles.png`
-
-![CPU 周期数](../../output/ExperienceGEMM/BLAS1/hw_metric_cycles.png)
-
-**观察**：
-
-- 随并行度增加而减少（直到 8 线程）
-- 16 线程时反而增加（竞争和调度开销）
+OMP 的总指令数随线程数近似线性增加，反映同步指令开销的累积；BLAS 在 1–8 线程范围内指令数相对稳定，体现了其 SIMD 优化路径的高效性。在 16 线程配置下，BLAS 在 128/256/512 矩阵时出现指令数暴增（128×128 从 1.74B 增至 438.68B，约 252 倍），方差同时急剧扩大。对比不同矩阵规模的单位操作指令数（Instr/Op），128×128 约为 0.587，1024×1024 约为 0.128，前者是后者的 4.5 倍。这说明绝对指令数的膨胀主要源于同步开销在极小计算工作量上的比例放大，而非计算本身产生了更多指令。
 
 **图表**：每周期指令数 (IPC) `output/ExperienceGEMM/BLAS1/hw_metric_ipc.png`
 
 ![每周期指令数 (IPC)](../../output/ExperienceGEMM/BLAS1/hw_metric_ipc.png)
 
-**观察**：
-
-- BLAS：高 IPC（1.3-1.8，流水线饱和）
-- OMP：中等 IPC（3.3-6.7，包含同步指令）
-- **异常**：BLAS 16 线程 IPC > 10
-  **解读**：IPC 异常过高，说明 "instructions retired / cycles" 已不再是有效工作的代理指标（极大概率是同步/自旋等待指令的过度表达以及 SMT 争用效应）。
-
-**定义澄清**：
-
-需要注意的是，IPC 在此处反映的是 instructions retired per cycle，而非有效计算吞吐。
-
-[注意] *我不确定 IPC 在这里是否是合适的性能指标；更多把它当作异常信号而非性能度量。*
-
-### 自旋等待深度分析 (BLAS 16线程异常)
-
-#### 问题陈述
-
-BLAS 16线程在128/256/512矩阵时出现指令数暴增和方差过大的现象:
-
-| 矩阵 | 8线程指令数 | 16线程指令数 | 倍增 |
-| ------ | ------------ | ------------- | ------ |
-| 128×128 | 1.74B | 438.68B | 252× |
-
-**核心疑问**: 为什么仅仅是使用了超线程，指令数会暴增252倍？这难道全是无效指令吗？
-
-**假设**: 并非指令“凭空产生”，而是**固定的同步开销**被分摊到了**极小的计算工作量**上。即：单位操作的指令成本 (Instr/Op) 激增。
-
-#### 实验设计
-
-为了回答这个问题，我们进行两个核心验证实验：
-
-**实验A:** 矩阵规模对比 (固定开销占比)
-
-- 目标: 证明 "指令数暴增" 的本质是 **同步开销占比 (Overhead Ratio)** 过高。
-- 方法: 计算 "单位操作指令数" (Instr/Op)，对比不同矩阵尺寸。
-- 预期: 若 N=128 的单位开销显著高于 N=1024，说明固定开销(同步)占主导。
-
-**实验B:** CPU亲和性与调度影响
-
-- 目标: 证明 "不绑定核心" 导致的调度争抢是性能恶化的根源。
-- 方法: 对比 **默认调度** (允许线程在核间漂移) vs **严格绑定** (使用 `OMP_PROC_BIND=true OMP_PLACES=cores`)。
-- 注意: `taskset` 仅限制进程可用的核心范围，而 `OMP_PROC_BIND` 强制将每个线程固定在特定核心上，防止核内争抢。
-- 预期: 绑定核心后，如果指令数和 CS 恢复正常，则实锤调度争抢为病因。
-
-#### 实验结果分析
-
-**实验A结果:** 矩阵规模效应 (单位开销分析)
-
-| 矩阵规模 | 总指令数 | 估算单位开销 (Instr/Op) | 结论 |
-| --------- | --------- | ------------------------ | --- |
-| 128×128 | 438.68B | **0.587** (极高) | **同步主导** |
-| 1024×1024 | 132.59B | **0.128** (正常) | **计算主导** |
-
-**深度解读**:
-小矩阵 (128x128) 的单位操作指令数 (0.587) 是大矩阵 (0.128) 的 **4.5倍**。
-这意味着在小矩阵计算中，每进行一次有效的浮点运算，CPU 都要花费额外的大量指令去处理同步和锁（因为计算结束得太快，线程大部分时间都在 Barrier 处空转）。
-**因此，所谓的“指令数暴增”，本质上是同步开销在总指令数中的占比被数学放大了。**
-
-**实验B结果:** 调度争抢验证 (关键证据)
-
-对比 16 线程在有无绑定情况下的表现 (128x128, 5000 iters):
-
-| 指标 | 配置A (自由调度/默认) | 配置B (CPU绑定/Taskset) | 变化 |
-| :--- | :--- | :--- | :--- |
-| **Context Switches** | 2,013 (甚至更多) | **14** | **-99.3%** |
-| **Instructions** | 13.45B | 4.05B | **-69.9%** |
-| **Cache Misses StdDev%** | 1.32% | **0.06%** | **稳定约22倍** |
-
-**核心结论**:
-
-1. **调度是万恶之源**: 仅仅通过绑定线程 (消除调度争用)，指令数直接从异常的 13.45B 降到了正常的 4.05B。这证明了那 90亿 条多出来的指令，全是线程在核心间“抢椅子”时空转浪费的。
-2. **CS即正义**: Context Switches 几乎归零 (14次)，说明内核不再频繁介入干预调度。
-
-**实验C (补充):** 稳定性窗口分析
-
-| 窗口大小 | 变异系数 (CV) | 状态 |
-| :--- | :--- | :--- |
-| **500 iters** | 30.34% | **短窗口不稳定** |
-| **2000 iters** | 1.44% | **标准窗口稳定** |
-
-**结论**: 16线程配置下在短窗口存在明显随机波动，但在 2000 次标准窗口下可稳定收敛。
-
-#### 诊断综述
-
-在 128×128 小矩阵 + 16 线程配置下的性能异常，其病理机制为：
-
-1. **先天不足**: 矩阵太小，计算很快完成，线程大部分时间在 Barrier 等待，**同步占比极高** (实验A)。
-2. **环境恶劣**: 线程数 (16) > 物理核心 (8)，且未绑定核心，导致**调度争抢** (实验B)。
-3. **恶性循环**: 操作系统频繁介入调度 (CS 暴增)，线程被迫在核心间迁移，导致正在自旋等待的线程被挂起，延长了整体等待时间，产生大量无效自旋指令。
-4. **随机震荡**: 这种争抢具有高度随机性，导致了性能的**极不稳定** (实验C)。
-
-### 重新测试增加CPU亲和性的性能对比
-
-**处方**: 使用 `OMP_PROC_BIND=true` 设定BLAS内部的OpenMP的行为，固定线程到物理核心，以避免16线程时的任务在核心间迁移。
-
-**图表**：最新的设定下的性能对比（按矩阵尺寸）`output/ExperienceGEMM/BLAS2/scaling_plot_advanced.png`
-
-![性能对比（按矩阵尺寸）](../../output/ExperienceGEMM/BLAS2/scaling_plot_advanced.png)
-
-**关键结论**：
-
-| 矩阵尺寸  | 最优配置        | 性能 (μs) | 相比单线程    |
-|-----------|-----------------|-----------|---------------|
-| 64×64     | BLAS 单线程     | 9.42      | -             |
-| 128×128   | BLAS 8线程      | 24.29     | 3.5× 加速     |
-| 256×256   | BLAS 8线程      | 123.75    | 5.0× 加速     |
-| 512×512   | BLAS 8线程      | 1428.53   | 3.3× 加速     |
-
-**观察**：
-
-1. **64×64**：BLAS 所有线程配置性能相同（~9.4 μs），多线程无益
-2. **128-512**：BLAS 8 线程最优，16 线程出现异常（指令数暴增）
-3. **OMP 16 线程**：在所有尺寸上都显著降级（超线程代价）
-4. **BLAS vs OMP**：BLAS 在所有配置下都显著优于 OMP（3.9-5.0× 加速）
+在正常配置下，BLAS 的 IPC 维持在 1.3–1.8，OMP 为 3.3–6.7（包含大量轻量级同步指令，拉高了 IPC 数值）。BLAS 16 线程出现 IPC > 10 的极端异常，这在方法学上意味着 instructions retired / cycles 已不再是有效计算吞吐的可靠代理指标——更可能是大量自旋等待指令（如 PAUSE）被计入，而这类低延迟指令在单位周期内退休数量极高，但不代表实际浮点工作。因此本文将该 IPC 异常作为故障诊断信号，而非性能评估指标。需要特别指出，OMP 在正常配置下的 IPC（3.3–6.7）高于 BLAS（1.3–1.8），这不代表 OMP 计算效率更高，而是反映其同步指令比例更高、单条指令的计算强度更低；本文不使用 IPC 直接排序两种实现的优劣，而是将其与执行时间、指令数和调度事件结合用于异常诊断。
 
 ---
 
-## 准备实验环境
+## 5. 16 线程异常的解释
+
+GEMM 的高性能实现（如 OpenBLAS 内部的 GotoBLAS 风格内核）通常已能充分占用物理核心上的 FMA 单元、SIMD 寄存器、L1/L2 缓存带宽以及 load/store 端口。SMT（超线程）并不增加新的物理执行资源，两个逻辑核心共享同一套物理资源；因此在计算密集型负载下，16 线程在 8 物理核心上不仅难以带来额外收益，还需要承担额外的竞争成本。小矩阵场景下，计算部分完成极快，线程在 barrier 处的自旋等待时间占比极高，这进一步放大了同步、调度和迁移的相对成本。
+
+从实验证据链来看，上下文切换和 CPU 迁移的急剧增加（分别达到约 89K 次和 12K–20K 次）是最直接可观测的信号，与性能退化在时间维度上同步出现。针对该异常设计的对照实验提供了进一步支持：在 128×128 矩阵、5000 次迭代的条件下，将线程绑定到物理核心（`OMP_PROC_BIND=true` + `taskset`，配置B）与自由调度（配置A）相比：
+
+| 指标 | 配置A（自由调度） | 配置B（线程绑定） | 变化 |
+|:---|:---|:---|:---|
+| Context Switches | 2,013（甚至更多） | 14 | −99.3% |
+| Instructions | 13.45B | 4.05B | −69.9% |
+| Cache Misses StdDev% | 1.32% | 0.06% | 稳定约 22 倍 |
+
+绑定线程后，上下文切换降至接近零，指令数减少约 70%，缓存缺失的方差大幅收窄。这一结果强支持调度/迁移是当前测量条件下最一致的主导解释，但需要说明的是：本实验尚未通过形式化对照排除 false sharing、内存带宽竞争等因素的贡献，以上结论是在现有证据下最一致的解释，而非对所有其他原因的完全排除。
+
+此外，补充实验表明 16 线程配置在短窗口（500 次迭代）下变异系数高达 30.34%，而在标准窗口（2000 次迭代）下降至 1.44%，说明该配置下测量的稳定性对采样窗口长度较为敏感。
+
+综合来看，16 线程在 8 物理核心上的异常机制可概括为：小矩阵的计算工作量不足以抵消同步固定开销（Instr/Op 占比极高），线程数超过物理核心数后调度竞争加剧（CS 和 migrations 显著增加），导致自旋等待时间被延长、指令数膨胀、性能退化。
+
+---
+
+## 6. 实验结论与参数建议
+
+基于上述实验结果，对不同规模矩阵的 GEMM 配置给出以下建议：
+
+**MNIST 28×28 / 64×64 量级**：BLAS 单线程是合理选择。矩阵尺寸未达到 OpenBLAS 内部并行化阈值，多线程配置的性能与单线程相当，额外的线程管理成本没有对应的计算收益。BLAS 的 SIMD 优化路径在单线程下已充分发挥效用。
+
+**128×128 至 512×512**：优先使用物理核心数附近的线程数。本实验中 8 线程（恰好等于通过 `taskset` 限制的物理核心数）在性能和稳定性上均为最优，相比单线程可获得 3.3×–5.0× 的加速。不应将逻辑核心数（本系统为 16 或 32）作为默认线程数，因为超线程配置在 GEMM 类计算密集型负载下不增加物理执行资源，反而引入额外的竞争开销。
+
+**大矩阵（≥ 1024×1024）**：补充测量显示 1024×1024 的 Instr/Op 约为 0.128，低于 128×128 的 0.587，说明同步开销占比下降、计算主导性增强。但由于本文主图集中在 64×64–512×512 范围，≥1024×1024 的扩展行为未经系统测量，具体最优线程数仍需在目标硬件上复测。工程默认可先以物理核心数作为线程数上限，并在实际场景下验证。
+
+在后续报告和性能对比中，16 线程配置适合作为"超线程压力测试"的参照基线，用于展示 SMT 在 GEMM 类负载下的局限性，而不应作为主推荐配置。
+
+推荐的运行环境配置：
 
 ```bash
-# 1. 检查当前调频器
-cpupower frequency-info
+OMP_PROC_BIND=true OMP_PLACES=cores taskset -c 0-7 ./your_gemm_binary
+```
 
-# 2. 设置为 'performance' 模式 (基础)
+---
+
+## 7. 附录：环境准备与复现命令
+
+### 验证 CPU 拓扑
+
+在使用 `taskset -c 0-7` 之前，建议通过以下命令确认 CPU 0–7 是否覆盖 8 个不同的物理核心：
+
+```bash
+lscpu -e=CPU,CORE,SOCKET,NODE
+```
+
+若输出中 CPU 0–7 对应的 CORE 列均不重复，则该配置等价于 8 个独立物理核心；若存在重复（表明 CPU 0–7 包含超线程对），需调整 `taskset` 参数以确保核心隔离。
+
+### 准备实验环境
+
+```bash
+# 设置为 performance 模式并锁定频率
 sudo cpupower frequency-set -g performance
-
-# 3. 强制锁定在 4GHz (严谨实验推荐)
-# 注意: 请确保散热良好，且CPU支持该频率
 sudo cpupower frequency-set -u 4000MHz -d 4000MHz
-
-# 4. 验证设置
 cpupower frequency-info | grep "current CPU frequency"
 
-# 清空页缓存 (减少内存分配波动)
+# 清空页缓存
 sync; echo 3 | sudo tee /proc/sys/vm/drop_caches
 
-# 关闭 Turbo Boost (使用验证过的 AMD/通用路径)
-echo "Turbo Boost Status Before:"
-cat /sys/devices/system/cpu/cpufreq/boost
-
+# 关闭 Turbo Boost（AMD 路径）
 if [ -f /sys/devices/system/cpu/cpufreq/boost ]; then
     echo 0 | sudo tee /sys/devices/system/cpu/cpufreq/boost
-    echo "Turbo Boost Status After (Should be 0):"
-    cat /sys/devices/system/cpu/cpufreq/boost
-else
-    echo "Warning: /sys/devices/system/cpu/cpufreq/boost not found"
 fi
 ```
 
-## 运行测试
+### 运行测试
 
 ```bash
-# 从项目根目录
 sudo taskset -c 0-7 bash scripts/ExperienceGEMM/find_optimal_threads.sh
 ```
 
-**结果**：`output/thread_scaling.csv`
+结果输出至：`output/thread_scaling.csv`
 
-## 生成图表
+### 生成图表
 
 ```bash
-# 扩展性图表
 python3 scripts/ExperienceGEMM/plot_scaling.py
-
-# 硬件指标图表
 python3 scripts/Utils/plot_metrics.py
 ```
 
-**生成的图表**：
+生成的图表：
 
-- `output/ExperienceGEMM/hw_metric_ipc.png`：每周期指令数 (IPC)
-- `output/ExperienceGEMM/hw_metric_instructions.png`：总指令数
-- `output/ExperienceGEMM/hw_metric_cycles.png`：CPU 周期数
-- `output/ExperienceGEMM/context_switches_vs_threads.png`：上下文切换（2×2）
-- `output/ExperienceGEMM/cache_misses_vs_threads.png`：缓存未命中（2×2，含方差）
-- `output/ExperienceGEMM/cache_cv_vs_threads.png`：缓存未命中变异系数（2×2）
-- `output/ExperienceGEMM/cpu_migrations_vs_threads.png`：CPU 迁移（2×2）
+- `output/ExperienceGEMM/BLAS1/scaling_plot_advanced.png`：执行时间与 IPC 扩展性
+- `output/ExperienceGEMM/BLAS2/scaling_plot_advanced.png`：绑定配置下的性能对比
+- `output/ExperienceGEMM/BLAS1/context_switches_vs_threads.png`：上下文切换（2×2）
+- `output/ExperienceGEMM/BLAS1/cpu_migrations_vs_threads.png`：CPU 迁移（2×2）
+- `output/ExperienceGEMM/BLAS1/cache_misses_vs_threads.png`：缓存缺失（2×2，含方差）
+- `output/ExperienceGEMM/BLAS1/cache_cv_vs_threads.png`：缓存缺失变异系数（2×2）
+- `output/ExperienceGEMM/BLAS1/hw_metric_instructions.png`：总指令数
+- `output/ExperienceGEMM/BLAS1/hw_metric_ipc.png`：每周期指令数 (IPC)
+- `output/ExperienceGEMM/BLAS1/hw_metric_cycles.png`：CPU 周期数
 
----
-
-## 结论和建议
-
-### 对于 28×28 矩阵（MNIST 项目）
-
-**建议**：**BLAS 单线程**
-
-**理由**：
-
-1. 尺寸太小，无法从并行中受益
-2. 同步开销 > 计算收益
-3. BLAS 优化（SIMD）即使单线程也占主导
-
-### 对于中等矩阵（256×256 - 512×512）
-
-**建议**：**8 线程**
-
-**理由**：
-
-1. 收益/稳定性的良好折衷
-2. 避免超线程
-3. 减少同步/调度开销
-
-### 对于大矩阵（≥ 1024×1024）
-
-**建议**：**物理核心数（8）**
-
-**理由**：
-
-1. 计算主导同步
-2. 最大化资源利用
-3. 避免超线程竞争
-
----
-
-## 方法学经验
-
-### 1. 理解 `perf` 修饰符
-
-- `:u` 排除内核事件 → **对 context-switches 无效**（事件发生在内核态）
-- 无修饰符 → 完整测量（用户态 + 内核态）
-
-### 2. Uncore PMU vs Core PMU
-
-- **Uncore**（L3）：仅系统级，被其他进程污染，适合长窗口定性分析
-- **Core**（cache-misses）：按进程，适合定量比较，但精确含义依赖架构
-
-### 3. 方差作为指标
-
-- **高方差**：非确定性现象（调度、迁移、缓存争用）
-- **低方差**：可靠测量，稳定行为
-
-### 4. 小矩阵 ≠ 大矩阵
-
-- **小矩阵**：同步/调度主导，高方差
-- **大矩阵**：计算主导，低方差
-
-### 5. 因果推断需要证据
-
-- 单一指标无法唯一归因
-- 需要结合多个指标（调度、迁移、缓存）
-- 需要对照实验验证假说
-
----
-
-## 恢复环境
+### 恢复环境
 
 ```bash
-# 恢复 CPU 为省电模式
 sudo cpupower frequency-set -g powersave
 sudo cpupower frequency-set -d 421MHz -u 5386MHz
-
-# 恢复 perf_event_paranoid（可选）
 sudo sysctl -w kernel.perf_event_paranoid=2
 ```
 

@@ -1,0 +1,124 @@
+version: 1
+plan: gotoblas_nn_fast_path
+
+required_fields:
+  - family_id
+  - phase
+  - search_params
+  - record_only_params
+  - later_phase_params
+  - budget.max_configs
+  - budget.repeats
+  - metrics.primary
+  - metrics.secondary
+
+defaults:
+  budget:
+    max_configs: 120
+    repeats: 3
+    probe_repeats: 3
+    target_runtime_ms: null
+    min_repeats: 3
+    max_repeats: 500
+  metrics:
+    primary: gflops_geomean
+    secondary:
+      - time_us_median
+      - gflops_p20
+      - shape_split_risk
+  execution:
+    warmup: 5
+    trim_percent: 10
+    omp_places: cores
+    layer_b_minimal_env:
+      bind_core: [off, on]
+      omp_proc_bind: [false, true]
+      omp_places: [cores]
+      repetitions_search_dimension: false
+
+phases:
+  - family_id: "*"
+    phase: layer_a_coarse
+    search_params:
+      MATMUL_GOTO_KERNEL: [avx2_4x8, avx2_5x8, avx2_6x8, avx2_8x4, avx2_8x8, avx2_4x16, avx2_6x16]
+      MATMUL_PACK_K: [128]
+      OMP_NUM_THREADS: [1, 2, 4, 8]
+    record_only_params:
+      MATMUL_IMPL: omp_gotoblas_avx2
+      MATMUL_PACK_M: 256
+      MATMUL_PACK_N: 256
+      OMP_PROC_BIND: true
+      OMP_PLACES: cores
+    later_phase_params:
+      MATMUL_PACK_M: [128, 256, 384]
+      MATMUL_PACK_N: [128, 256, 384]
+      bind_core: [off, on]
+      OMP_PROC_BIND: [false, true]
+    budget:
+      max_configs: 120
+      repeats: 3
+      probe_repeats: 3
+      target_runtime_ms: 100
+      min_repeats: 5
+      max_repeats: 500
+    metrics:
+      primary: gflops_geomean
+      secondary:
+        - time_us_median
+        - gflops_p20
+        - shape_split_risk
+
+  - family_id: "*"
+    phase: layer_a_refine
+    search_params:
+      MATMUL_GOTO_KERNEL: [avx2_4x8, avx2_5x8, avx2_6x8, avx2_8x4, avx2_8x8, avx2_4x16, avx2_6x16]
+      MATMUL_PACK_M: [128, 256, 384]
+      MATMUL_PACK_N: [128, 256, 384]
+      MATMUL_PACK_K: [96, 128, 160]
+      OMP_NUM_THREADS: [1, 2, 4, 8]
+    record_only_params:
+      MATMUL_IMPL: omp_gotoblas_avx2
+      OMP_PROC_BIND: true
+      OMP_PLACES: cores
+    later_phase_params:
+      bind_core: [off, on]
+      OMP_PROC_BIND: [false, true]
+      OMP_PLACES: [cores]
+    budget:
+      max_configs: 120
+      repeats: 3
+      probe_repeats: 3
+      target_runtime_ms: 100
+      min_repeats: 5
+      max_repeats: 500
+    metrics:
+      primary: gflops_geomean
+      secondary:
+        - time_us_median
+        - gflops_p20
+        - shape_split_risk
+
+  - family_id: "*"
+    phase: layer_b_environment
+    search_params:
+      bind_core: [off, on]
+      OMP_PROC_BIND: [false, true]
+      OMP_PLACES: [cores]
+    record_only_params:
+      repetitions: fixed_by_benchmark
+      benchmark_statistics: trimmed_mean
+    later_phase_params:
+      family_thresholds: deferred_to_layer_c
+    budget:
+      max_configs: 120
+      repeats: 3
+      probe_repeats: 3
+      target_runtime_ms: null
+      min_repeats: 3
+      max_repeats: 120
+    metrics:
+      primary: gflops_geomean
+      secondary:
+        - time_us_median
+        - gflops_p20
+        - shape_split_risk

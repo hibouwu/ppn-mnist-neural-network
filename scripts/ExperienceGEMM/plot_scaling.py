@@ -4,6 +4,8 @@ import os
 import sys
 import argparse
 
+LINE_WIDTH = 1.0
+
 # Ensure output directory exists
 os.makedirs('output/ExperienceGEMM', exist_ok=True)
 
@@ -55,35 +57,45 @@ if not os.path.exists(csv_file):
     print(f"Error: {csv_file} not found.")
     sys.exit(1)
 
+def load_csv_with_source_adjustments(path, is_extra=False):
+    try:
+        frame = pd.read_csv(path)
+    except Exception as e:
+        print(f"Error reading CSV {path}: {e}")
+        sys.exit(1)
+
+    # Keep the original source path so downstream logic can distinguish
+    # historical baseline rows from newly appended experiment rows.
+    frame['_SourceCSV'] = os.path.basename(path)
+
+    # Special-case the standalone AVX-512 result file that represents the
+    # newer unroll+prefetch path. Keep the old AVX-512 rows in the 4-way CSV
+    # untouched so both can coexist in the same comparison plot.
+    if is_extra and os.path.basename(path) == 'thread_scaling_avx512.csv':
+        if 'Implementation' in frame.columns:
+            frame['Implementation'] = frame['Implementation'].replace(
+                {'omp_gotoblas_avx512': 'omp_unroll_prefetch'}
+            )
+    return frame
+
+
 # Load data
-try:
-    df = pd.read_csv(csv_file)
-except Exception as e:
-    print(f"Error reading CSV: {e}")
-    sys.exit(1)
+df = load_csv_with_source_adjustments(csv_file, is_extra=False)
 
 for extra in args.extra_csv:
     if not os.path.exists(extra):
         print(f"Error: extra CSV {extra} not found.")
         sys.exit(1)
-    try:
-        extra_df = pd.read_csv(extra)
-        df = pd.concat([df, extra_df], ignore_index=True)
-        print(f"Merged: {extra} ({len(extra_df)} rows)")
-    except Exception as e:
-        print(f"Error reading extra CSV {extra}: {e}")
-        sys.exit(1)
+    extra_df = load_csv_with_source_adjustments(extra, is_extra=True)
+    df = pd.concat([df, extra_df], ignore_index=True)
+    print(f"Merged: {extra} ({len(extra_df)} rows)")
 
 compare_df = None
 if args.compare_csv:
     if not os.path.exists(args.compare_csv):
         print(f"Error: compare CSV {args.compare_csv} not found.")
         sys.exit(1)
-    try:
-        compare_df = pd.read_csv(args.compare_csv)
-    except Exception as e:
-        print(f"Error reading compare CSV: {e}")
-        sys.exit(1)
+    compare_df = load_csv_with_source_adjustments(args.compare_csv, is_extra=False)
 
 # Handle numeric conversion
 if 'Time_us' in df.columns:
@@ -108,6 +120,8 @@ if compare_df is not None:
     compare_df = compare_df.dropna(subset=['Threads'])
     if args.max_threads is not None:
         compare_df = compare_df[compare_df['Threads'] <= args.max_threads].copy()
+
+thread_ticks = sorted(df['Threads'].dropna().astype(int).unique().tolist())
 
 # Get Sizes
 if 'Size' in df.columns:
@@ -178,7 +192,7 @@ def plot_gflops_scaling():
             c = colors[idx % len(colors)]
             m = markers[idx % len(markers)]
             ax.plot(grp_df['Threads'], grp_df['GFLOPS'],
-                    marker=m, color=c, linewidth=2, label=grp)
+                    marker=m, color=c, linewidth=LINE_WIDTH, label=grp)
             threads_seen.update(grp_df['Threads'].dropna().tolist())
 
         ax.set_title(f'Matrix Size: {size}×{size}')
@@ -229,7 +243,7 @@ def plot_time_scaling():
             if not grp_data.empty:
                 c = colors[idx % len(colors)]
                 m = markers[idx % len(markers)]
-                ax.plot(grp_data['Threads'], grp_data['Time'], linestyle='-', marker=m, label=grp, color=c, linewidth=2)
+                ax.plot(grp_data['Threads'], grp_data['Time'], linestyle='-', marker=m, label=grp, color=c, linewidth=LINE_WIDTH)
                 if 'StdDev_us' in grp_data.columns:
                     std_dev = pd.to_numeric(grp_data['StdDev_us'], errors='coerce') / 1_000_000.0
                     ax.fill_between(grp_data['Threads'], grp_data['Time'] - std_dev, grp_data['Time'] + std_dev, color=c, alpha=0.2)
@@ -292,14 +306,14 @@ def plot_time_comparison():
             c_data = compare_df[(compare_df['Size'] == size) & (compare_df['Group'] == grp)].sort_values('Threads')
             
             if not b_data.empty:
-                ax.plot(b_data['Threads'], b_data['Time'], linestyle='-', marker=m, label=f'{args.base_label} {grp}', color=c, linewidth=2)
+                ax.plot(b_data['Threads'], b_data['Time'], linestyle='-', marker=m, label=f'{args.base_label} {grp}', color=c, linewidth=LINE_WIDTH)
                 if 'StdDev_us' in b_data.columns:
                     std_dev = pd.to_numeric(b_data['StdDev_us'], errors='coerce') / 1_000_000.0
                     ax.fill_between(b_data['Threads'], b_data['Time'] - std_dev, b_data['Time'] + std_dev, color=c, alpha=0.15)
                 threads.update(b_data['Threads'].dropna().tolist())
                 
             if not c_data.empty:
-                ax.plot(c_data['Threads'], c_data['Time'], linestyle='--', marker=m, label=f'{args.compare_label} {grp}', color=c, linewidth=2)
+                ax.plot(c_data['Threads'], c_data['Time'], linestyle='--', marker=m, label=f'{args.compare_label} {grp}', color=c, linewidth=LINE_WIDTH)
                 if 'StdDev_us' in c_data.columns:
                     std_dev = pd.to_numeric(c_data['StdDev_us'], errors='coerce') / 1_000_000.0
                     ax.fill_between(c_data['Threads'], c_data['Time'] - std_dev, c_data['Time'] + std_dev, color=c, alpha=0.15)
@@ -378,7 +392,7 @@ def plot_hardware_metrics():
             # 1. Plot OMP (Blue solid line)
             omp_data = data_size[data_size['Implementation'] == 'omp'].sort_values('Threads')
             if not omp_data.empty:
-                ax.plot(omp_data['Threads'], omp_data[metric], 'o-', label='OpenMP', color='blue', linewidth=2)
+                ax.plot(omp_data['Threads'], omp_data[metric], 'o-', label='OpenMP', color='blue', linewidth=LINE_WIDTH)
                 
                 if stddev_col and stddev_col in omp_data.columns:
                     # Use actual StdDev
@@ -399,7 +413,7 @@ def plot_hardware_metrics():
             # 2. Plot BLAS (Red solid line)
             blas_data = data_size[data_size['Implementation'] == 'blas'].sort_values('Threads')
             if not blas_data.empty:
-                ax.plot(blas_data['Threads'], blas_data[metric], 's-', label='BLAS', color='red', linewidth=2)
+                ax.plot(blas_data['Threads'], blas_data[metric], 's-', label='BLAS', color='red', linewidth=LINE_WIDTH)
                 
                 # Ajouter zone d'erreur
                 stddev_col = stddev_cols.get(metric)
@@ -421,7 +435,8 @@ def plot_hardware_metrics():
             ax.set_xlabel('Threads')
             ax.set_ylabel(label)
             ax.grid(True, which='both', linestyle='--', alpha=0.7)
-            ax.set_xticks([1, 2, 4, 8, 16])
+            if thread_ticks:
+                ax.set_xticks(thread_ticks)
             
             # Log scale for Cache Misses if range is huge
             if metric in ['CacheMisses', 'L3_Misses', 'L3_Misses_SysWide']:
@@ -458,7 +473,7 @@ def plot_context_switches():
         omp_data = df[(df['Implementation'] == 'omp') & (df['Size'] == size)]
         if len(omp_data) > 0 and 'CS' in omp_data.columns:
             ax.plot(omp_data['Threads'], omp_data['CS'], 'o-', 
-                   label='OpenMP', color='blue', linewidth=2, markersize=6)
+                   label='OpenMP', color='blue', linewidth=LINE_WIDTH, markersize=6)
             # Ajouter bande d'erreur
             if 'CS_StdDev' in omp_data.columns:
                 lower = omp_data['CS'] - omp_data['CS_StdDev']
@@ -469,7 +484,7 @@ def plot_context_switches():
         blas_data = df[(df['Implementation'] == 'blas') & (df['Size'] == size)]
         if len(blas_data) > 0 and 'CS' in blas_data.columns:
             ax.plot(blas_data['Threads'], blas_data['CS'], 's-', 
-                   label='BLAS', color='red', linewidth=2, markersize=6)
+                   label='BLAS', color='red', linewidth=LINE_WIDTH, markersize=6)
             # Ajouter bande d'erreur
             if 'CS_StdDev' in blas_data.columns:
                 lower = blas_data['CS'] - blas_data['CS_StdDev']
@@ -480,7 +495,8 @@ def plot_context_switches():
         ax.set_ylabel('Context Switches', fontsize=11)
         ax.set_title(f'{size}×{size} Matrix', fontsize=12, fontweight='bold')
         ax.set_yscale('log')
-        ax.set_xticks([1, 2, 4, 8, 16])
+        if thread_ticks:
+            ax.set_xticks(thread_ticks)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=10)
     
@@ -513,7 +529,7 @@ def plot_cpu_migrations():
         if len(omp_data) > 0 and 'CpuMigrations' in omp_data.columns:
             if omp_data['CpuMigrations'].notna().any():
                 ax.plot(omp_data['Threads'], omp_data['CpuMigrations'], 'o-', 
-                       label='OpenMP', color='blue', linewidth=2, markersize=6)
+                       label='OpenMP', color='blue', linewidth=LINE_WIDTH, markersize=6)
                 # Ajouter bande d'erreur
                 if 'Mig_StdDev' in omp_data.columns:
                     lower = omp_data['CpuMigrations'] - omp_data['Mig_StdDev']
@@ -525,7 +541,7 @@ def plot_cpu_migrations():
         if len(blas_data) > 0 and 'CpuMigrations' in blas_data.columns:
             if blas_data['CpuMigrations'].notna().any():
                 ax.plot(blas_data['Threads'], blas_data['CpuMigrations'], 's-', 
-                       label='BLAS', color='red', linewidth=2, markersize=6)
+                       label='BLAS', color='red', linewidth=LINE_WIDTH, markersize=6)
                 # Ajouter bande d'erreur
                 if 'Mig_StdDev' in blas_data.columns:
                     lower = blas_data['CpuMigrations'] - blas_data['Mig_StdDev']
@@ -536,7 +552,8 @@ def plot_cpu_migrations():
         ax.set_ylabel('CPU Migrations', fontsize=11)
         ax.set_title(f'{size}×{size} Matrix', fontsize=12, fontweight='bold')
         ax.set_yscale('log')
-        ax.set_xticks([1, 2, 4, 8, 16])
+        if thread_ticks:
+            ax.set_xticks(thread_ticks)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=10)
     
@@ -568,7 +585,7 @@ def plot_cache_misses_with_variance():
         omp_data = df[(df['Implementation'] == 'omp') & (df['Size'] == size)]
         if len(omp_data) > 0 and 'CacheMisses' in omp_data.columns:
             ax.plot(omp_data['Threads'], omp_data['CacheMisses'], 'o-', 
-                   label='OpenMP', color='blue', linewidth=2, markersize=6)
+                    label='OpenMP', color='blue', linewidth=LINE_WIDTH, markersize=6)
             # Ajouter bande d'erreur
             if 'Cache_StdDev' in omp_data.columns:
                 lower = omp_data['CacheMisses'] - omp_data['Cache_StdDev']
@@ -579,7 +596,7 @@ def plot_cache_misses_with_variance():
         blas_data = df[(df['Implementation'] == 'blas') & (df['Size'] == size)]
         if len(blas_data) > 0 and 'CacheMisses' in blas_data.columns:
             ax.plot(blas_data['Threads'], blas_data['CacheMisses'], 's-', 
-                   label='BLAS', color='red', linewidth=2, markersize=6)
+                    label='BLAS', color='red', linewidth=LINE_WIDTH, markersize=6)
             # Ajouter bande d'erreur
             if 'Cache_StdDev' in blas_data.columns:
                 lower = blas_data['CacheMisses'] - blas_data['Cache_StdDev']
@@ -590,7 +607,8 @@ def plot_cache_misses_with_variance():
         ax.set_ylabel('Cache Misses', fontsize=11)
         ax.set_title(f'{size}×{size} Matrix', fontsize=12, fontweight='bold')
         ax.set_yscale('log')
-        ax.set_xticks([1, 2, 4, 8, 16])
+        if thread_ticks:
+            ax.set_xticks(thread_ticks)
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=10)
     
@@ -626,18 +644,19 @@ def plot_cache_cv():
         omp_data = df_cv[(df_cv['Implementation'] == 'omp') & (df_cv['Size'] == size)]
         if len(omp_data) > 0:
             ax.plot(omp_data['Threads'], omp_data['Cache_CV'], 'o-', 
-                   label='OpenMP', color='blue', linewidth=2, markersize=6)
+                   label='OpenMP', color='blue', linewidth=LINE_WIDTH, markersize=6)
         
         # BLAS - ligne rouge continue
         blas_data = df_cv[(df_cv['Implementation'] == 'blas') & (df_cv['Size'] == size)]
         if len(blas_data) > 0:
             ax.plot(blas_data['Threads'], blas_data['Cache_CV'], 's-', 
-                   label='BLAS', color='red', linewidth=2, markersize=6)
+                   label='BLAS', color='red', linewidth=LINE_WIDTH, markersize=6)
         
         ax.set_xlabel('Threads', fontsize=11)
         ax.set_ylabel('Cache Misses CV (%)', fontsize=11)
         ax.set_title(f'{size}×{size} Matrix', fontsize=12, fontweight='bold')
-        ax.set_xticks([1, 2, 4, 8, 16])
+        if thread_ticks:
+            ax.set_xticks(thread_ticks)
         ax.set_ylim(0, 30)  # Fixer la plage de l'axe Y à 0-30%
         ax.grid(True, alpha=0.3)
         ax.axhline(y=5, color='gray', linestyle='--', alpha=0.5, linewidth=1)

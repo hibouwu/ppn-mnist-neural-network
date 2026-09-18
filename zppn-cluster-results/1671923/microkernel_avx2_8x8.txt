@@ -1,0 +1,6 @@
+Mode: timing
+Done. Mean: 0.000000323611 s, StdDev: 0.000000000451 s, Reps: 100, InnerIters: 5000
+Kernel: avx2_8x8, MR: 8, NR: 8, KC: 256
+TimedCalls: 500000, PerfCallScale: 1
+PerfCalls: 500000, FLOPsPerCall: 32768, PerfFLOPs: 16384000000
+Result check: 2532066.332390127238
